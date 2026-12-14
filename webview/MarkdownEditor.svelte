@@ -3252,6 +3252,38 @@
             }
         };
         const handleUnload = () => commitWysiwygEdits();
+
+        // VS Code blurs the webview iframe when focus leaves it (Alt focuses the
+        // menu bar on Windows/Linux, Alt/Cmd+Tab switches windows). When focus
+        // returns, the iframe's activeElement is <body>, so the caret is lost.
+        // Remember the last caret inside the editor and restore it on refocus.
+        let savedRange: Range | null = null;
+        let pendingRestore = 0;
+        const handleSelectionChange = () => {
+            if (!wysiwygEl || document.activeElement !== wysiwygEl) return;
+            const sel = window.getSelection();
+            if (sel && sel.rangeCount > 0 && wysiwygEl.contains(sel.anchorNode)) {
+                savedRange = sel.getRangeAt(0).cloneRange();
+            }
+        };
+        const handleWindowFocus = () => {
+            cancelAnimationFrame(pendingRestore);
+            pendingRestore = requestAnimationFrame(() => {
+                if (!previewEditMode || !wysiwygEl || !savedRange) return;
+                const active = document.activeElement;
+                if (active && active !== document.body && active !== document.documentElement) return;
+                if (!wysiwygEl.contains(savedRange.startContainer)) return;
+                wysiwygEl.focus({ preventScroll: true });
+                const sel = window.getSelection();
+                sel?.removeAllRanges();
+                sel?.addRange(savedRange);
+            });
+        };
+        const cancelRestore = () => cancelAnimationFrame(pendingRestore);
+        document.addEventListener('selectionchange', handleSelectionChange);
+        window.addEventListener('focus', handleWindowFocus);
+        window.addEventListener('pointerdown', cancelRestore, true);
+
         document.addEventListener('click', handleDocClick);
         document.addEventListener('mousedown', handleDocMouseDown, true);
         window.addEventListener('keydown', handleKeyDown, true);
@@ -3260,6 +3292,10 @@
         window.addEventListener('beforeunload', handleUnload);
         if (mode === 'wysiwyg') void enterPreviewEditMode(true);
         return () => {
+            cancelAnimationFrame(pendingRestore);
+            document.removeEventListener('selectionchange', handleSelectionChange);
+            window.removeEventListener('focus', handleWindowFocus);
+            window.removeEventListener('pointerdown', cancelRestore, true);
             document.removeEventListener('click', handleDocClick);
             document.removeEventListener('mousedown', handleDocMouseDown, true);
             window.removeEventListener('keydown', handleKeyDown, true);
