@@ -3257,47 +3257,87 @@
         // menu bar on Windows/Linux, Alt/Cmd+Tab switches windows). When focus
         // returns, the iframe's activeElement is <body>, so the caret is lost.
         // Remember the last caret inside the editor and restore it on refocus.
+        //
+        // On desktop, the second Alt (and returning via Alt/Cmd+Tab) restores focus
+        // by DOM-focusing VS Code's outer webview iframe. Its host page never
+        // forwards that focus into our nested frame. The host page is same-origin,
+        // so we can see that state and pull focus into the editor ourselves.
+        //
+        // A single restore on one focus event is racy (VS Code's own focus
+        // tracking polls every 250ms and may refocus after us; rAF can be delayed
+        // while the window is being re-activated), so instead enforce the
+        // invariant: whenever focus is stuck in the host page or lands on our
+        // <body> right after a refocus, put it back in the editor. Checked on
+        // focus events, a few retries after them, and a light poll.
         let savedRange: Range | null = null;
-        let pendingRestore = 0;
+        let lastPointerDown = 0;
+        let lastFocusGain = 0;
+        let hostWindow: Window | null = null;
+        try {
+            // VS Code's host script overwrites `window.parent = window` inside the
+            // content frame, so reach the real host page via our <iframe> element.
+            hostWindow = window.frameElement?.ownerDocument?.defaultView ?? null;
+        } catch {
+            hostWindow = null; // cross-origin host (e.g. dev harness): nothing to hook
+        }
         const handleSelectionChange = () => {
-            if (!wysiwygEl || document.activeElement !== wysiwygEl) return;
+            if (!wysiwygEl || document.activeElement !== wysiwygEl || !document.hasFocus()) return;
             const sel = window.getSelection();
             if (sel && sel.rangeCount > 0 && wysiwygEl.contains(sel.anchorNode)) {
                 savedRange = sel.getRangeAt(0).cloneRange();
             }
         };
-        const handleWindowFocus = () => {
-            cancelAnimationFrame(pendingRestore);
-            pendingRestore = requestAnimationFrame(() => {
-                if (!previewEditMode || !wysiwygEl || !savedRange) return;
-                const active = document.activeElement;
-                if (active && active !== document.body && active !== document.documentElement && active !== wysiwygEl) return;
-                if (!wysiwygEl.contains(savedRange.startContainer)) return;
-                window.focus();
-                wysiwygEl.focus({ preventScroll: true });
-                const sel = window.getSelection();
-                sel?.removeAllRanges();
-                sel?.addRange(savedRange);
-            });
-        };
-        const cancelRestore = () => cancelAnimationFrame(pendingRestore);
-        // On desktop, the second Alt (and returning via Alt/Cmd+Tab) restores focus
-        // by DOM-focusing VS Code's outer webview iframe. Its host page never
-        // forwards that focus into our nested frame, so our own window never gets
-        // a focus event. The host page is same-origin, so listen there too and
-        // pull focus into the editor ourselves.
-        let hostWindow: Window | null = null;
-        try {
-            if (window.parent !== window) {
-                hostWindow = window.parent;
-                hostWindow.addEventListener('focus', handleWindowFocus);
+        const isBlank = (el: Element | null) => !el || el === document.body || el === document.documentElement;
+        const hostHasFocus = () => {
+            try {
+                return !!hostWindow && hostWindow.document.hasFocus();
+            } catch {
+                return false;
             }
+        };
+        const ensureEditorFocus = () => {
+            if (!previewEditMode || !wysiwygEl || !savedRange) return;
+            if (Date.now() - lastPointerDown < 1500) return; // focus came from a click: respect it
+            if (!wysiwygEl.contains(savedRange.startContainer)) return;
+            const ours = document.hasFocus();
+            // Stuck in the host page (nothing focusable there but our frame).
+            const stuckInHost = !ours && hostHasFocus();
+            // Our window got focus back but nothing inside it is focused.
+            const stuckOnBody = ours && isBlank(document.activeElement) && Date.now() - lastFocusGain < 1500;
+            if (!stuckInHost && !stuckOnBody) return;
+            window.focus();
+            wysiwygEl.focus({ preventScroll: true });
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(savedRange);
+        };
+        const retryTimers: number[] = [];
+        const handleFocusGain = () => {
+            lastFocusGain = Date.now();
+            retryTimers.splice(0).forEach(clearTimeout);
+            ensureEditorFocus();
+            for (const delay of [0, 50, 150, 300, 600]) retryTimers.push(window.setTimeout(ensureEditorFocus, delay));
+        };
+        // A key typed while focus is still stuck in the host page would be lost;
+        // move focus into the editor first so the key lands there.
+        const handleHostKeyDown = () => ensureEditorFocus();
+        const handlePointerDown = () => {
+            lastPointerDown = Date.now();
+        };
+        const handleVisibility = () => {
+            if (document.visibilityState === 'visible') handleFocusGain();
+        };
+        const focusPoll = window.setInterval(ensureEditorFocus, 150);
+        try {
+            hostWindow?.addEventListener('focus', handleFocusGain);
+            hostWindow?.addEventListener('keydown', handleHostKeyDown, true);
         } catch {
-            hostWindow = null; // cross-origin host (e.g. dev harness): nothing to hook
+            /* ignore */
         }
         document.addEventListener('selectionchange', handleSelectionChange);
-        window.addEventListener('focus', handleWindowFocus);
-        window.addEventListener('pointerdown', cancelRestore, true);
+        document.addEventListener('visibilitychange', handleVisibility);
+        window.addEventListener('focus', handleFocusGain);
+        window.addEventListener('pointerdown', handlePointerDown, true);
 
         document.addEventListener('click', handleDocClick);
         document.addEventListener('mousedown', handleDocMouseDown, true);
@@ -3307,15 +3347,18 @@
         window.addEventListener('beforeunload', handleUnload);
         if (mode === 'wysiwyg') void enterPreviewEditMode(true);
         return () => {
-            cancelAnimationFrame(pendingRestore);
+            clearInterval(focusPoll);
+            retryTimers.splice(0).forEach(clearTimeout);
             try {
-                hostWindow?.removeEventListener('focus', handleWindowFocus);
+                hostWindow?.removeEventListener('focus', handleFocusGain);
+                hostWindow?.removeEventListener('keydown', handleHostKeyDown, true);
             } catch {
                 /* host gone */
             }
             document.removeEventListener('selectionchange', handleSelectionChange);
-            window.removeEventListener('focus', handleWindowFocus);
-            window.removeEventListener('pointerdown', cancelRestore, true);
+            document.removeEventListener('visibilitychange', handleVisibility);
+            window.removeEventListener('focus', handleFocusGain);
+            window.removeEventListener('pointerdown', handlePointerDown, true);
             document.removeEventListener('click', handleDocClick);
             document.removeEventListener('mousedown', handleDocMouseDown, true);
             window.removeEventListener('keydown', handleKeyDown, true);
