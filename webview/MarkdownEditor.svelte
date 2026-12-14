@@ -3321,6 +3321,42 @@
         // A key typed while focus is still stuck in the host page would be lost;
         // move focus into the editor first so the key lands there.
         const handleHostKeyDown = () => ensureEditorFocus();
+        // Fast Alt+Tab back into VS Code: Alt is still held when the window regains
+        // focus and is released inside our webview. VS Code's webview host forwards
+        // every key to the workbench, which treats that lone Alt release as "focus
+        // the menu bar" and steals focus from the editor. Swallow Alt events that
+        // are leftovers of a window switch so they never get forwarded. Our
+        // capture listener on the window runs before the host's bubble listeners.
+        let altDownSinceFocus = false;
+        let swallowAltUp = false;
+        const ALT_SWITCH_WINDOW_MS = 1000;
+        const isLoneAlt = (e: KeyboardEvent) => e.key === 'Alt' && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+        const handleAltKeyDown = (e: KeyboardEvent) => {
+            if (!isLoneAlt(e)) {
+                altDownSinceFocus = false;
+                return;
+            }
+            if (Date.now() - lastFocusGain < ALT_SWITCH_WINDOW_MS) {
+                e.stopImmediatePropagation();
+                swallowAltUp = true;
+                return;
+            }
+            altDownSinceFocus = true;
+        };
+        const handleAltKeyUp = (e: KeyboardEvent) => {
+            if (e.key !== 'Alt') return;
+            const leftover = swallowAltUp || !altDownSinceFocus || Date.now() - lastFocusGain < ALT_SWITCH_WINDOW_MS;
+            swallowAltUp = false;
+            altDownSinceFocus = false;
+            if (leftover) {
+                e.stopImmediatePropagation();
+                ensureEditorFocus();
+            }
+        };
+        const resetAltState = () => {
+            altDownSinceFocus = false;
+            swallowAltUp = false;
+        };
         const handlePointerDown = () => {
             lastPointerDown = Date.now();
         };
@@ -3331,9 +3367,16 @@
         try {
             hostWindow?.addEventListener('focus', handleFocusGain);
             hostWindow?.addEventListener('keydown', handleHostKeyDown, true);
+            if (hostWindow && hostWindow !== window) {
+                hostWindow.addEventListener('keydown', handleAltKeyDown, true);
+                hostWindow.addEventListener('keyup', handleAltKeyUp, true);
+            }
         } catch {
             /* ignore */
         }
+        window.addEventListener('keydown', handleAltKeyDown, true);
+        window.addEventListener('keyup', handleAltKeyUp, true);
+        window.addEventListener('blur', resetAltState);
         document.addEventListener('selectionchange', handleSelectionChange);
         document.addEventListener('visibilitychange', handleVisibility);
         window.addEventListener('focus', handleFocusGain);
@@ -3352,9 +3395,14 @@
             try {
                 hostWindow?.removeEventListener('focus', handleFocusGain);
                 hostWindow?.removeEventListener('keydown', handleHostKeyDown, true);
+                hostWindow?.removeEventListener('keydown', handleAltKeyDown, true);
+                hostWindow?.removeEventListener('keyup', handleAltKeyUp, true);
             } catch {
                 /* host gone */
             }
+            window.removeEventListener('keydown', handleAltKeyDown, true);
+            window.removeEventListener('keyup', handleAltKeyUp, true);
+            window.removeEventListener('blur', resetAltState);
             document.removeEventListener('selectionchange', handleSelectionChange);
             document.removeEventListener('visibilitychange', handleVisibility);
             window.removeEventListener('focus', handleFocusGain);
