@@ -3271,8 +3271,9 @@
             pendingRestore = requestAnimationFrame(() => {
                 if (!previewEditMode || !wysiwygEl || !savedRange) return;
                 const active = document.activeElement;
-                if (active && active !== document.body && active !== document.documentElement) return;
+                if (active && active !== document.body && active !== document.documentElement && active !== wysiwygEl) return;
                 if (!wysiwygEl.contains(savedRange.startContainer)) return;
+                window.focus();
                 wysiwygEl.focus({ preventScroll: true });
                 const sel = window.getSelection();
                 sel?.removeAllRanges();
@@ -3280,6 +3281,20 @@
             });
         };
         const cancelRestore = () => cancelAnimationFrame(pendingRestore);
+        // On desktop, the second Alt (and returning via Alt/Cmd+Tab) restores focus
+        // by DOM-focusing VS Code's outer webview iframe. Its host page never
+        // forwards that focus into our nested frame, so our own window never gets
+        // a focus event. The host page is same-origin, so listen there too and
+        // pull focus into the editor ourselves.
+        let hostWindow: Window | null = null;
+        try {
+            if (window.parent !== window) {
+                hostWindow = window.parent;
+                hostWindow.addEventListener('focus', handleWindowFocus);
+            }
+        } catch {
+            hostWindow = null; // cross-origin host (e.g. dev harness): nothing to hook
+        }
         document.addEventListener('selectionchange', handleSelectionChange);
         window.addEventListener('focus', handleWindowFocus);
         window.addEventListener('pointerdown', cancelRestore, true);
@@ -3293,6 +3308,11 @@
         if (mode === 'wysiwyg') void enterPreviewEditMode(true);
         return () => {
             cancelAnimationFrame(pendingRestore);
+            try {
+                hostWindow?.removeEventListener('focus', handleWindowFocus);
+            } catch {
+                /* host gone */
+            }
             document.removeEventListener('selectionchange', handleSelectionChange);
             window.removeEventListener('focus', handleWindowFocus);
             window.removeEventListener('pointerdown', cancelRestore, true);
